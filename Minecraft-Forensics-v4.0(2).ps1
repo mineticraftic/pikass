@@ -2618,7 +2618,7 @@ $ReportBlocks.Add({
 
 
 # ---------------------------------------------------------------------
-# PHASE 2: DISPLAY FULL REPORT ALL AT ONCE
+# PHASE 2: DISPLAY FULL REPORT + CAPTURE EXACT CONSOLE TEXT
 # ---------------------------------------------------------------------
 
 Write-Host ""
@@ -2627,10 +2627,2170 @@ Write-Host "  [+] All 17 Forensic Scans Completed Successfully!" -ForegroundColo
 Write-Host "  [+] Rendering Detailed Analysis Report below..." -ForegroundColor Green
 Write-Host "======================================================================" -ForegroundColor Green
 
-# Execute all delayed report blocks sequentially
+# Capture every Write-Host message while still displaying it.
+# Write-Host uses PowerShell's Information stream, so stream 6 is
+# intentionally redirected here. Microsoft documents this behavior.
+$ConsoleReport = [System.Collections.Generic.List[string]]::new()
+
 foreach ($Block in $ReportBlocks) {
-    & $Block
+
+    $CapturedBlock = @(
+        & $Block 6>&1
+    )
+
+    foreach ($Record in $CapturedBlock) {
+
+        if ($Record -is [System.Management.Automation.InformationRecord]) {
+            $Text = [string]$Record.MessageData
+        }
+        else {
+            $Text = [string]$Record
+        }
+
+        if ($null -ne $Text) {
+
+            # Keep the exact text for HTML.
+            $ConsoleReport.Add($Text)
+
+            # Still show it in the PowerShell window.
+            Write-Host $Text
+        }
+    }
 }
+
+# ---------------------------------------------------------------------
+# PHASE 3: BEAUTIFUL FULL-DEPTH HTML FORENSIC REPORT
+# ---------------------------------------------------------------------
+
+Show-ScanStatus 18 "Generating Full-Depth HTML Forensic Report"
+
+$ReportPath = Join-Path $env:USERPROFILE "Desktop\Minecraft_Forensic_Report.html"
+$ReportGeneratedAt = Get-Date
+
+# =====================================================================
+# HTML HELPERS
+# =====================================================================
+
+function Convert-HtmlSafe {
+    param([AllowNull()][object]$Value)
+
+    if ($null -eq $Value) {
+        return ""
+    }
+
+    return [System.Net.WebUtility]::HtmlEncode(
+        [string]$Value
+    )
+}
+
+
+function Format-HtmlValue {
+    param(
+        [AllowNull()][object]$Value,
+        [int]$Depth = 0
+    )
+
+    if ($Depth -gt 5) {
+        return "<span class='muted'>[maximum nesting depth]</span>"
+    }
+
+    if ($null -eq $Value) {
+        return "<span class='muted'>N/A</span>"
+    }
+
+    # Strings
+    if ($Value -is [string]) {
+
+        if ([string]::IsNullOrWhiteSpace($Value)) {
+            return "<span class='muted'>—</span>"
+        }
+
+        return "<span class='value'>" +
+            (Convert-HtmlSafe $Value) +
+            "</span>"
+    }
+
+    # Boolean
+    if ($Value -is [bool]) {
+
+        if ($Value) {
+            return "<span class='badge badge-green'>TRUE</span>"
+        }
+
+        return "<span class='badge badge-red'>FALSE</span>"
+    }
+
+    # DateTime
+    if ($Value -is [datetime]) {
+
+        return "<span class='value'>" +
+            (Convert-HtmlSafe (
+                $Value.ToString("yyyy-MM-dd HH:mm:ss")
+            )) +
+            "</span>"
+    }
+
+    # DateTimeOffset
+    if ($Value -is [datetimeoffset]) {
+
+        return "<span class='value'>" +
+            (Convert-HtmlSafe (
+                $Value.ToString("yyyy-MM-dd HH:mm:ss zzz")
+            )) +
+            "</span>"
+    }
+
+    # Collections / arrays
+    if ($Value -is [System.Collections.IEnumerable] -and
+        $Value -isnot [string]) {
+
+        $Items = @($Value)
+
+        if ($Items.Count -eq 0) {
+            return "<span class='muted'>Empty</span>"
+        }
+
+        $Html = "<div class='nested-list'>"
+
+        foreach ($Item in $Items) {
+
+            $Html +=
+                "<div class='nested-item'>" +
+                (Format-HtmlValue $Item ($Depth + 1)) +
+                "</div>"
+        }
+
+        $Html += "</div>"
+
+        return $Html
+    }
+
+    # Hashtable
+    if ($Value -is [System.Collections.IDictionary]) {
+
+        $Html = "<div class='kv-grid'>"
+
+        foreach ($Key in $Value.Keys) {
+
+            $Html +=
+                "<div class='kv-key'>" +
+                (Convert-HtmlSafe $Key) +
+                "</div>"
+
+            $Html +=
+                "<div class='kv-value'>" +
+                (Format-HtmlValue $Value[$Key] ($Depth + 1)) +
+                "</div>"
+        }
+
+        $Html += "</div>"
+
+        return $Html
+    }
+
+    # PSCustomObject / normal object
+    try {
+
+        $Properties = @(
+            $Value.PSObject.Properties |
+            Where-Object {
+                $_.MemberType -match "Property|NoteProperty"
+            }
+        )
+
+        if ($Properties.Count -gt 0) {
+
+            $Html = "<div class='object-box'>"
+
+            foreach ($Property in $Properties) {
+
+                $Html +=
+                    "<div class='object-row'>" +
+
+                    "<div class='object-key'>" +
+                    (Convert-HtmlSafe $Property.Name) +
+                    "</div>" +
+
+                    "<div class='object-value'>" +
+                    (Format-HtmlValue $Property.Value ($Depth + 1)) +
+                    "</div>" +
+
+                    "</div>"
+            }
+
+            $Html += "</div>"
+
+            return $Html
+        }
+    }
+    catch {
+    }
+
+    return "<span class='value'>" +
+        (Convert-HtmlSafe $Value) +
+        "</span>"
+}
+
+
+function Convert-CollectionToHtmlTable {
+
+    param(
+        [AllowNull()][object]$Data,
+        [string]$EmptyMessage = "No records returned."
+    )
+
+    if ($null -eq $Data) {
+
+        return @"
+<div class="empty-state">
+    <div class="empty-icon">✓</div>
+    <div>$EmptyMessage</div>
+</div>
+"@
+    }
+
+    $Items = @($Data)
+
+    if ($Items.Count -eq 0) {
+
+        return @"
+<div class="empty-state">
+    <div class="empty-icon">✓</div>
+    <div>$EmptyMessage</div>
+</div>
+"@
+    }
+
+    # --------------------------------------------------------------
+    # Strings / primitive arrays
+    # --------------------------------------------------------------
+
+    $Primitive =
+        $Items | Where-Object {
+            $_ -is [string] -or
+            $_ -is [ValueType]
+        }
+
+    if ($Primitive.Count -eq $Items.Count) {
+
+        $Html = "<div class='string-list'>"
+
+        foreach ($Item in $Items) {
+
+            $Html +=
+                "<div class='string-row'>" +
+                (Format-HtmlValue $Item) +
+                "</div>"
+        }
+
+        $Html += "</div>"
+
+        return $Html
+    }
+
+    # --------------------------------------------------------------
+    # Object collection
+    # --------------------------------------------------------------
+
+    $AllProperties = New-Object System.Collections.Generic.List[string]
+
+    foreach ($Item in $Items) {
+
+        if ($null -eq $Item) {
+            continue
+        }
+
+        try {
+
+            foreach ($Property in $Item.PSObject.Properties) {
+
+                if (
+                    $Property.MemberType -match "Property|NoteProperty" -and
+                    -not $AllProperties.Contains($Property.Name)
+                ) {
+                    $AllProperties.Add($Property.Name)
+                }
+            }
+        }
+        catch {
+        }
+    }
+
+    if ($AllProperties.Count -eq 0) {
+
+        return Convert-HtmlSafe (
+            ($Items | Out-String).Trim()
+        )
+    }
+
+    $Html = @"
+<div class="table-wrap">
+<table class="data-table">
+<thead>
+<tr>
+"@
+
+    foreach ($Property in $AllProperties) {
+
+        $Html +=
+            "<th>" +
+            (Convert-HtmlSafe $Property) +
+            "</th>"
+    }
+
+    $Html += "</tr></thead><tbody>"
+
+    $RowIndex = 0
+
+    foreach ($Item in $Items) {
+
+        $RowIndex++
+
+        $Html +=
+            "<tr class='" +
+            ($(if ($RowIndex % 2 -eq 0) { "even" } else { "odd" })) +
+            "'>"
+
+        foreach ($Property in $AllProperties) {
+
+            $PropertyValue = $null
+
+            try {
+                $PropertyValue =
+                    $Item.PSObject.Properties[$Property].Value
+            }
+            catch {
+            }
+
+            $Html +=
+                "<td>" +
+                (Format-HtmlValue $PropertyValue) +
+                "</td>"
+        }
+
+        $Html += "</tr>"
+    }
+
+    $Html += "</tbody></table></div>"
+
+    return $Html
+}
+
+
+function Add-HtmlSection {
+
+    param(
+        [int]$Number,
+        [string]$Title,
+        [string]$Subtitle,
+        [AllowNull()][object]$Data,
+        [string]$EmptyMessage = "No data was returned."
+    )
+
+    $script:HtmlBody += @"
+<section class="report-card" id="section-$Number">
+
+    <div class="section-header">
+
+        <div class="section-number">
+            $("{0:D2}" -f $Number)
+        </div>
+
+        <div class="section-title-wrap">
+            <h2>$(Convert-HtmlSafe $Title)</h2>
+
+            $(if ($Subtitle) {
+                "<div class='section-subtitle'>" +
+                (Convert-HtmlSafe $Subtitle) +
+                "</div>"
+            })
+        </div>
+
+    </div>
+
+    <div class="section-body">
+
+        $(Convert-CollectionToHtmlTable `
+            -Data $Data `
+            -EmptyMessage $EmptyMessage)
+
+    </div>
+
+</section>
+"@
+}
+
+
+# =====================================================================
+# HTML DOCUMENT HEADER
+# =====================================================================
+
+$ComputerName = $env:COMPUTERNAME
+$Username = $env:USERNAME
+$PowerShellVersion = $PSVersionTable.PSVersion.ToString()
+$OSCaption = "Windows"
+$ExecutionSeconds = [math]::Round(
+    $Stopwatch.Elapsed.TotalSeconds,
+    2
+)
+
+$HtmlHeader = @"
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+
+<meta charset="UTF-8">
+
+<meta name="viewport"
+      content="width=device-width, initial-scale=1.0">
+
+<title>Minecraft Forensic Audit Report</title>
+
+<style>
+
+:root {
+
+    --bg: #080b10;
+    --bg2: #0d1117;
+
+    --panel: #111720;
+    --panel2: #151c26;
+
+    --border: #263241;
+
+    --text: #e6edf3;
+    --muted: #8b98a8;
+
+    --blue: #58a6ff;
+    --cyan: #39d0ff;
+
+    --green: #3fb950;
+    --yellow: #d29922;
+    --red: #ff5c5c;
+    --purple: #a371f7;
+
+    --shadow:
+        0 12px 35px rgba(0,0,0,.35);
+}
+
+
+* {
+    box-sizing: border-box;
+}
+
+
+html {
+    scroll-behavior: smooth;
+}
+
+
+body {
+
+    margin: 0;
+
+    background:
+        radial-gradient(
+            circle at top left,
+            rgba(40,120,255,.09),
+            transparent 35%
+        ),
+
+        radial-gradient(
+            circle at top right,
+            rgba(130,70,255,.07),
+            transparent 30%
+        ),
+
+        var(--bg);
+
+    color: var(--text);
+
+    font-family:
+        "Segoe UI",
+        Inter,
+        system-ui,
+        -apple-system,
+        sans-serif;
+
+    min-height: 100vh;
+}
+
+
+/* ================================================================
+   TOP HEADER
+   ================================================================ */
+
+.hero {
+
+    max-width: 1450px;
+
+    margin: 0 auto;
+
+    padding: 42px 28px 22px;
+}
+
+
+.hero-panel {
+
+    background:
+        linear-gradient(
+            135deg,
+            rgba(88,166,255,.12),
+            rgba(163,113,247,.08)
+        ),
+
+        var(--panel);
+
+    border:
+        1px solid
+        rgba(88,166,255,.28);
+
+    border-radius: 18px;
+
+    padding: 30px;
+
+    box-shadow: var(--shadow);
+}
+
+
+.eyebrow {
+
+    color: var(--cyan);
+
+    font-family:
+        Consolas,
+        "Courier New",
+        monospace;
+
+    font-size: 12px;
+
+    font-weight: 700;
+
+    letter-spacing: 2px;
+
+    text-transform: uppercase;
+
+    margin-bottom: 10px;
+}
+
+
+.hero h1 {
+
+    margin: 0;
+
+    font-size: clamp(28px, 4vw, 48px);
+
+    line-height: 1.1;
+
+    letter-spacing: -.8px;
+
+    background:
+        linear-gradient(
+            90deg,
+            #ffffff,
+            #8ac8ff
+        );
+
+    -webkit-background-clip: text;
+
+    background-clip: text;
+
+    color: transparent;
+}
+
+
+.hero-description {
+
+    color: var(--muted);
+
+    margin-top: 12px;
+
+    font-size: 14px;
+
+    max-width: 850px;
+
+    line-height: 1.65;
+}
+
+
+/* ================================================================
+   META GRID
+   ================================================================ */
+
+.meta-grid {
+
+    display: grid;
+
+    grid-template-columns:
+        repeat(
+            auto-fit,
+            minmax(190px, 1fr)
+        );
+
+    gap: 10px;
+
+    margin-top: 24px;
+}
+
+
+.meta-card {
+
+    background: rgba(0,0,0,.20);
+
+    border:
+        1px solid
+        var(--border);
+
+    border-radius: 10px;
+
+    padding: 12px 14px;
+}
+
+
+.meta-label {
+
+    color: var(--muted);
+
+    font-size: 10px;
+
+    text-transform: uppercase;
+
+    letter-spacing: 1px;
+
+    margin-bottom: 5px;
+}
+
+
+.meta-value {
+
+    color: var(--text);
+
+    font-family:
+        Consolas,
+        "Courier New",
+        monospace;
+
+    font-size: 13px;
+
+    overflow-wrap: anywhere;
+}
+
+
+/* ================================================================
+   LAYOUT
+   ================================================================ */
+
+.layout {
+
+    max-width: 1450px;
+
+    margin: 0 auto;
+
+    padding: 0 28px 60px;
+
+    display: grid;
+
+    grid-template-columns:
+        245px
+        minmax(0, 1fr);
+
+    gap: 22px;
+}
+
+
+@media(max-width: 900px) {
+
+    .layout {
+        grid-template-columns: 1fr;
+    }
+
+    .sidebar {
+        position: static !important;
+    }
+}
+
+
+/* ================================================================
+   SIDEBAR
+   ================================================================ */
+
+.sidebar {
+
+    position: sticky;
+
+    top: 18px;
+
+    align-self: start;
+
+    background: var(--panel);
+
+    border:
+        1px solid
+        var(--border);
+
+    border-radius: 14px;
+
+    padding: 14px;
+
+    box-shadow: var(--shadow);
+
+    max-height:
+        calc(100vh - 36px);
+
+    overflow-y: auto;
+}
+
+
+.sidebar-title {
+
+    color: var(--muted);
+
+    font-size: 10px;
+
+    font-weight: 700;
+
+    letter-spacing: 1.4px;
+
+    text-transform: uppercase;
+
+    padding: 8px 10px 10px;
+}
+
+
+.sidebar a {
+
+    display: block;
+
+    color: #aeb9c7;
+
+    text-decoration: none;
+
+    font-size: 12px;
+
+    padding: 8px 10px;
+
+    border-radius: 7px;
+
+    transition:
+        background .15s,
+        color .15s;
+}
+
+
+.sidebar a:hover {
+
+    background:
+        rgba(88,166,255,.10);
+
+    color:
+        var(--blue);
+}
+
+
+/* ================================================================
+   REPORT CARDS
+   ================================================================ */
+
+.report-card {
+
+    background:
+        linear-gradient(
+            180deg,
+            rgba(255,255,255,.018),
+            rgba(255,255,255,0)
+        ),
+
+        var(--panel);
+
+    border:
+        1px solid
+        var(--border);
+
+    border-radius: 15px;
+
+    margin-bottom: 18px;
+
+    overflow: hidden;
+
+    box-shadow: var(--shadow);
+
+    scroll-margin-top: 18px;
+}
+
+
+.section-header {
+
+    display: flex;
+
+    align-items: center;
+
+    gap: 14px;
+
+    padding: 17px 20px;
+
+    background:
+        linear-gradient(
+            90deg,
+            rgba(88,166,255,.08),
+            transparent
+        );
+
+    border-bottom:
+        1px solid
+        var(--border);
+}
+
+
+.section-number {
+
+    width: 38px;
+
+    height: 38px;
+
+    display: flex;
+
+    align-items: center;
+
+    justify-content: center;
+
+    flex-shrink: 0;
+
+    border-radius: 9px;
+
+    background:
+        rgba(88,166,255,.12);
+
+    border:
+        1px solid
+        rgba(88,166,255,.28);
+
+    color:
+        var(--blue);
+
+    font-family:
+        Consolas,
+        monospace;
+
+    font-size: 12px;
+
+    font-weight: 800;
+}
+
+
+.section-title-wrap h2 {
+
+    margin: 0;
+
+    font-size: 15px;
+
+    font-weight: 700;
+}
+
+
+.section-subtitle {
+
+    margin-top: 3px;
+
+    color: var(--muted);
+
+    font-size: 11px;
+}
+
+
+.section-body {
+
+    padding: 18px;
+}
+
+
+/* ================================================================
+   TABLES
+   ================================================================ */
+
+.table-wrap {
+
+    width: 100%;
+
+    overflow-x: auto;
+
+    border-radius: 9px;
+
+    border:
+        1px solid
+        var(--border);
+}
+
+
+.data-table {
+
+    width: 100%;
+
+    border-collapse: collapse;
+
+    min-width: 620px;
+
+    font-family:
+        Consolas,
+        "Courier New",
+        monospace;
+
+    font-size: 11px;
+}
+
+
+.data-table th {
+
+    position: sticky;
+
+    top: 0;
+
+    background:
+        #1a2430;
+
+    color:
+        #8dccff;
+
+    text-align: left;
+
+    padding: 10px;
+
+    border-bottom:
+        1px solid
+        #334354;
+
+    white-space: nowrap;
+}
+
+
+.data-table td {
+
+    padding: 9px 10px;
+
+    border-bottom:
+        1px solid
+        rgba(48,63,79,.55);
+
+    vertical-align: top;
+
+    max-width: 650px;
+
+    overflow-wrap: anywhere;
+}
+
+
+.data-table tr.even {
+
+    background:
+        rgba(255,255,255,.018);
+}
+
+
+.data-table tr:hover {
+
+    background:
+        rgba(88,166,255,.065);
+}
+
+
+/* ================================================================
+   VALUES / BADGES
+   ================================================================ */
+
+.value {
+
+    color: #d9e2ec;
+}
+
+
+.muted {
+
+    color: #667587;
+}
+
+
+.badge {
+
+    display: inline-block;
+
+    padding: 2px 7px;
+
+    border-radius: 999px;
+
+    font-size: 9px;
+
+    font-weight: 800;
+
+    letter-spacing: .5px;
+}
+
+
+.badge-green {
+
+    color: #7ee787;
+
+    background:
+        rgba(63,185,80,.13);
+
+    border:
+        1px solid
+        rgba(63,185,80,.28);
+}
+
+
+.badge-red {
+
+    color: #ff8b8b;
+
+    background:
+        rgba(255,92,92,.13);
+
+    border:
+        1px solid
+        rgba(255,92,92,.28);
+}
+
+
+/* ================================================================
+   NESTED DATA
+   ================================================================ */
+
+.nested-list {
+
+    display: grid;
+
+    gap: 4px;
+}
+
+
+.nested-item {
+
+    padding: 4px 7px;
+
+    background:
+        rgba(0,0,0,.18);
+
+    border-left:
+        2px solid
+        rgba(88,166,255,.35);
+
+    border-radius: 4px;
+}
+
+
+.object-box {
+
+    border:
+        1px solid
+        var(--border);
+
+    border-radius: 7px;
+
+    overflow: hidden;
+}
+
+
+.object-row {
+
+    display: grid;
+
+    grid-template-columns:
+        minmax(130px, 30%)
+        minmax(0, 1fr);
+
+    border-bottom:
+        1px solid
+        var(--border);
+}
+
+
+.object-row:last-child {
+    border-bottom: none;
+}
+
+
+.object-key {
+
+    padding: 7px 9px;
+
+    background:
+        rgba(255,255,255,.025);
+
+    color:
+        #8dccff;
+
+    font-family:
+        Consolas,
+        monospace;
+
+    font-size: 10px;
+}
+
+
+.object-value {
+
+    padding: 7px 9px;
+
+    overflow-wrap: anywhere;
+}
+
+
+.kv-grid {
+
+    display: grid;
+
+    grid-template-columns:
+        minmax(120px, 30%)
+        minmax(0, 1fr);
+
+    border:
+        1px solid
+        var(--border);
+
+    border-radius: 7px;
+
+    overflow: hidden;
+}
+
+
+.kv-key,
+.kv-value {
+
+    padding: 7px 9px;
+
+    border-bottom:
+        1px solid
+        var(--border);
+}
+
+
+.kv-key {
+
+    color:
+        #8dccff;
+
+    background:
+        rgba(255,255,255,.025);
+}
+
+
+.kv-value {
+
+    overflow-wrap:
+        anywhere;
+}
+
+
+.string-list {
+
+    display: grid;
+
+    gap: 5px;
+}
+
+
+.string-row {
+
+    padding: 8px 10px;
+
+    background:
+        rgba(0,0,0,.20);
+
+    border:
+        1px solid
+        var(--border);
+
+    border-radius: 6px;
+
+    font-family:
+        Consolas,
+        monospace;
+
+    font-size: 11px;
+
+    overflow-wrap: anywhere;
+}
+
+
+/* ================================================================
+   CONSOLE TRANSCRIPT
+   ================================================================ */
+
+.console-card {
+
+    background:
+        #05070a;
+
+    border:
+        1px solid
+        #202a35;
+
+    border-radius: 10px;
+
+    overflow: hidden;
+}
+
+
+.console-top {
+
+    display: flex;
+
+    align-items: center;
+
+    gap: 7px;
+
+    padding: 9px 12px;
+
+    background:
+        #111820;
+
+    border-bottom:
+        1px solid
+        #202a35;
+}
+
+
+.dot {
+
+    width: 9px;
+
+    height: 9px;
+
+    border-radius: 50%;
+
+    background: #526170;
+}
+
+
+.console-title {
+
+    margin-left: 5px;
+
+    color: #78889a;
+
+    font-size: 10px;
+
+    font-family:
+        Consolas,
+        monospace;
+}
+
+
+.console-output {
+
+    padding: 15px;
+
+    max-height: 700px;
+
+    overflow: auto;
+
+    color:
+        #b8c7d8;
+
+    font-family:
+        Consolas,
+        "Cascadia Mono",
+        "Courier New",
+        monospace;
+
+    font-size: 11px;
+
+    line-height: 1.55;
+
+    white-space: pre-wrap;
+
+    word-break: break-word;
+}
+
+
+/* ================================================================
+   FOOTER
+   ================================================================ */
+
+.footer {
+
+    max-width: 1450px;
+
+    margin: 0 auto;
+
+    padding: 10px 28px 45px;
+
+    color:
+        #586779;
+
+    font-size: 10px;
+
+    text-align: center;
+
+    font-family:
+        Consolas,
+        monospace;
+}
+
+</style>
+
+</head>
+
+<body>
+
+
+<header class="hero">
+
+<div class="hero-panel">
+
+<div class="eyebrow">
+    MINECRAFT FORENSIC & SCREENSHARE SUITE
+</div>
+
+<h1>
+    Full-Depth Forensic Audit
+</h1>
+
+<div class="hero-description">
+    Complete structured export of the forensic scan,
+    including raw console-equivalent output and
+    underlying scan datasets. No intentional report
+    sections are omitted.
+</div>
+
+
+<div class="meta-grid">
+
+<div class="meta-card">
+    <div class="meta-label">Computer</div>
+    <div class="meta-value">
+        $(Convert-HtmlSafe $ComputerName)
+    </div>
+</div>
+
+<div class="meta-card">
+    <div class="meta-label">User</div>
+    <div class="meta-value">
+        $(Convert-HtmlSafe $Username)
+    </div>
+</div>
+
+<div class="meta-card">
+    <div class="meta-label">Generated</div>
+    <div class="meta-value">
+        $(Convert-HtmlSafe (
+            $ReportGeneratedAt.ToString(
+                "yyyy-MM-dd HH:mm:ss"
+            )
+        ))
+    </div>
+</div>
+
+<div class="meta-card">
+    <div class="meta-label">PowerShell</div>
+    <div class="meta-value">
+        $(Convert-HtmlSafe $PowerShellVersion)
+    </div>
+</div>
+
+<div class="meta-card">
+    <div class="meta-label">Scan Runtime</div>
+    <div class="meta-value">
+        $ExecutionSeconds seconds
+    </div>
+</div>
+
+<div class="meta-card">
+    <div class="meta-label">Report Sections</div>
+    <div class="meta-value">
+        17 forensic sections
+    </div>
+</div>
+
+</div>
+
+</div>
+
+</header>
+
+
+<div class="layout">
+
+
+<aside class="sidebar">
+
+<div class="sidebar-title">
+    Navigation
+</div>
+
+<a href="#console">▸ Console-equivalent report</a>
+
+<a href="#section-1">01 · Recycle Bin</a>
+<a href="#section-2">02 · Minecraft</a>
+<a href="#section-3">03 · Launchers</a>
+<a href="#section-4">04 · Process / DLL</a>
+<a href="#section-5">05 · MuiCache</a>
+<a href="#section-6">06 · Scheduler / WDI</a>
+<a href="#section-7">07 · Java runtime</a>
+<a href="#section-8">08 · Temp / Dumps</a>
+<a href="#section-9">09 · PowerShell</a>
+<a href="#section-10">10 · USN / Security</a>
+<a href="#section-11">11 · Services / Policies</a>
+<a href="#section-12">12 · ADS</a>
+<a href="#section-13">13 · BAM</a>
+<a href="#section-14">14 · Network</a>
+<a href="#section-15">15 · Prefetch flags</a>
+<a href="#section-16">16 · Unloaded modules</a>
+<a href="#section-17">17 · Prefetch history</a>
+
+</aside>
+
+
+<main>
+
+
+<section class="report-card" id="console">
+
+<div class="section-header">
+
+<div class="section-number">
+    ▶
+</div>
+
+<div class="section-title-wrap">
+
+<h2>
+    Console-Equivalent Scan Output
+</h2>
+
+<div class="section-subtitle">
+    Captured during Phase II — not regenerated afterward
+</div>
+
+</div>
+
+</div>
+
+
+<div class="section-body">
+
+<div class="console-card">
+
+<div class="console-top">
+
+<span class="dot"></span>
+<span class="dot"></span>
+<span class="dot"></span>
+
+<span class="console-title">
+    Minecraft Forensic Suite — PowerShell Output
+</span>
+
+</div>
+
+
+<pre class="console-output">$(Convert-HtmlSafe (
+    if ($ConsoleReport -and $ConsoleReport.Count -gt 0) {
+        $ConsoleReport -join [Environment]::NewLine
+    }
+    else {
+        "[i] Console capture was unavailable."
+    }
+))</pre>
+
+</div>
+
+</div>
+
+</section>
+
+
+"@
+
+$HtmlBody = ""
+
+
+# =====================================================================
+# STRUCTURED SECTION DATA
+# =====================================================================
+
+# 01 ---------------------------------------------------------------
+
+$Sec1_Html = [PSCustomObject]@{
+    "Recycle Bin Found" =
+        $Sec1_Found
+
+    "Last Modified" =
+        $Sec1_FormattedDate
+
+    "Age" =
+        $Sec1_AgoString
+
+    "Path" =
+        $RecycleBinPath
+}
+
+Add-HtmlSection `
+    1 `
+    "Recycle Bin Modification Audit" `
+    "Filesystem modification state" `
+    $Sec1_Html `
+    "Recycle Bin information unavailable."
+
+
+# 02 ---------------------------------------------------------------
+
+$Sec2_Html = @()
+
+$Sec2_Html += [PSCustomObject]@{
+    "Default .minecraft" =
+        $Sec2_Exists
+
+    "Path" =
+        $MCDir
+
+    "CMClient Installed" =
+        $Sec2_CMExists
+}
+
+if ($Sec2_Mods) {
+
+    foreach ($Mod in @($Sec2_Mods)) {
+
+        $Sec2_Html += [PSCustomObject]@{
+            "Type" =
+                "Minecraft Mod"
+
+            "Name" =
+                $Mod.Name
+
+            "Last Modified" =
+                $Mod.LastWriteTime
+
+            "Length" =
+                $Mod.Length
+        }
+    }
+}
+
+if ($Sec2_GeneralJson) {
+
+    $Sec2_Html += [PSCustomObject]@{
+        "Type" =
+            "CMClient general.json"
+
+        "Name" =
+            $Sec2_GeneralJson.Name
+
+        "Last Modified" =
+            $Sec2_GeneralJson.LastWriteTime
+
+        "Length" =
+            $Sec2_GeneralJson.Length
+    }
+}
+
+if ($Sec2_ModulesJson) {
+
+    $Sec2_Html += [PSCustomObject]@{
+        "Type" =
+            "CMClient modules.json"
+
+        "Name" =
+            $Sec2_ModulesJson.Name
+
+        "Last Modified" =
+            $Sec2_ModulesJson.LastWriteTime
+
+        "Length" =
+            $Sec2_ModulesJson.Length
+    }
+}
+
+Add-HtmlSection `
+    2 `
+    "Default Minecraft & CMClient Audit" `
+    "Minecraft installation, mods and client metadata" `
+    $Sec2_Html `
+    "No Minecraft artifacts were returned."
+
+
+# 03 ---------------------------------------------------------------
+
+Add-HtmlSection `
+    3 `
+    "Alternative Launchers & Custom Directories" `
+    "Known alternate Minecraft client locations" `
+    $Sec3_FoundLaunchers `
+    "No secondary launcher directories detected."
+
+
+# 04 ---------------------------------------------------------------
+
+# Flatten nested Flagged DLL arrays so the HTML doesn't display
+# useless System.Object[] values.
+
+$Sec4_Html = @()
+
+foreach ($Result in @($Sec4_ProcAuditResults)) {
+
+    $Flagged = @($Result.Flagged)
+
+    if ($Flagged.Count -eq 0) {
+
+        $Sec4_Html += [PSCustomObject]@{
+            "Process" =
+                $Result.ProcessName
+
+            "PID" =
+                $Result.PID
+
+            "Module" =
+                "None returned"
+
+            "Access Error" =
+                $Result.AccessError
+        }
+
+    }
+    else {
+
+        foreach ($Dll in $Flagged) {
+
+            $Sec4_Html += [PSCustomObject]@{
+                "Process" =
+                    $Result.ProcessName
+
+                "PID" =
+                    $Result.PID
+
+                "Module" =
+                    $Dll
+
+                "Access Error" =
+                    $Result.AccessError
+            }
+        }
+    }
+}
+
+Add-HtmlSection `
+    4 `
+    "Advanced Process DLL & Injection Audit" `
+    "Loaded-module paths associated with audited processes" `
+    $Sec4_Html `
+    "No target-process module records returned."
+
+
+# 05 ---------------------------------------------------------------
+
+Add-HtmlSection `
+    5 `
+    "Registry MuiCache Artifact Analysis" `
+    "Potential executable execution traces" `
+    $Sec5_FlaggedTraces `
+    "No flagged MuiCache traces returned."
+
+
+# 06 ---------------------------------------------------------------
+
+$Sec6_Html = @()
+
+foreach ($Event in @($Sec6_ParsedTaskEvents)) {
+
+    $Sec6_Html += $Event
+}
+
+foreach ($Command in @($Sec6_SusStartupCmds)) {
+
+    $Sec6_Html += [PSCustomObject]@{
+        "Source" =
+            "WDI StartupInfo"
+
+        "Event Summary" =
+            $Command
+    }
+}
+
+Add-HtmlSection `
+    6 `
+    "Task Scheduler & Stealth Startup Audit" `
+    "Scheduled-task activity and WDI startup command traces" `
+    $Sec6_Html `
+    "No Task Scheduler/WDI records returned."
+
+
+# 07 ---------------------------------------------------------------
+
+$Sec7_Html = @()
+
+if ($JavaWmi) {
+
+    $Sec7_Html += [PSCustomObject]@{
+        "Process" =
+            "javaw.exe"
+
+        "PID" =
+            $JavaWmi.ProcessId
+
+        "Executable" =
+            $JavaWmi.ExecutablePath
+
+        "Command Line" =
+            $JavaWmi.CommandLine
+
+        "Active Instance Path" =
+            $Sec7_ActiveInstancePath
+
+        "Classpath JAR Count" =
+            @($Sec7_ClasspathJars).Count
+    }
+
+    foreach ($Jar in @($Sec7_PhysicalMods)) {
+
+        $Sec7_Html += [PSCustomObject]@{
+            "Process" =
+                "javaw.exe / physical mod"
+
+            "PID" =
+                $JavaWmi.ProcessId
+
+            "Executable" =
+                $Jar.FullName
+
+            "Last Modified" =
+                $Jar.LastWriteTime
+
+            "Length" =
+                $Jar.Length
+        }
+    }
+
+}
+else {
+
+    $Sec7_Html += [PSCustomObject]@{
+        "Process" =
+            "javaw.exe"
+
+        "Status" =
+            "Not running"
+    }
+}
+
+Add-HtmlSection `
+    7 `
+    "Live Process & Memory Discrepancy Audit" `
+    "Current Java runtime state and active Minecraft instance information" `
+    $Sec7_Html `
+    "javaw.exe is not currently running."
+
+
+# 08 ---------------------------------------------------------------
+
+$Sec8_Html = @(
+    @($Sec8_SusTempFiles)
+
+    foreach ($Dump in @($Sec8_Dumps)) {
+
+        [PSCustomObject]@{
+            "Name" =
+                $Dump.Name
+
+            "Last Modified" =
+                $Dump.LastWriteTime
+
+            "Full Name" =
+                $Dump.FullName
+
+            "Artifact Type" =
+                "Crash Dump"
+        }
+    }
+)
+
+Add-HtmlSection `
+    8 `
+    "Temporary Artifacts & CrashDumps" `
+    "Executable/archive indicators and crash-dump artifacts" `
+    $Sec8_Html `
+    "No temporary executable/archive or crash-dump records returned."
+
+
+# 09 ---------------------------------------------------------------
+
+$Sec9_Html = @()
+
+if ($Sec9_Exists) {
+
+    foreach ($Line in @($Sec9_HistoryContent)) {
+
+        $Sec9_Html += [PSCustomObject]@{
+            "History Entry" =
+                $Line
+        }
+    }
+
+}
+else {
+
+    $Sec9_Html += [PSCustomObject]@{
+        "History File" =
+            $PSHistoryPath
+
+        "Exists" =
+            $false
+    }
+}
+
+Add-HtmlSection `
+    9 `
+    "PowerShell Execution History" `
+    "Last recorded PSReadLine entries retained by the scan" `
+    $Sec9_Html `
+    "No PowerShell history entries returned."
+
+
+# 10 ---------------------------------------------------------------
+
+$Sec10_Html = @()
+
+$Sec10_Html += [PSCustomObject]@{
+    "USN Journal Disabled" =
+        $Sec10_UsnDisabled
+
+    "Lowest Valid USN" =
+        $Sec10_LowestUsn
+
+    "Next USN" =
+        $Sec10_NextUsn
+}
+
+foreach ($Message in @($Sec10_RawNtfsModified)) {
+
+    $Sec10_Html += [PSCustomObject]@{
+        "Artifact" =
+            "NTFS USN Journal"
+
+        "Details" =
+            $Message
+    }
+}
+
+foreach ($Event in @($Sec10_ParsedTimeEvents)) {
+
+    $Sec10_Html += [PSCustomObject]@{
+        "Artifact" =
+            "Security Event 4616"
+
+        "Details" =
+            $Event
+    }
+}
+
+foreach ($Event in @($Sec10_JournalEvents)) {
+
+    $Sec10_Html += [PSCustomObject]@{
+        "Artifact" =
+            "Application Event 3079"
+
+        "Details" =
+            $Event.Message
+
+        "Time Created" =
+            $Event.TimeCreated
+    }
+}
+
+foreach ($Event in @($Sec10_LogClearedEvents)) {
+
+    $Sec10_Html += [PSCustomObject]@{
+        "Artifact" =
+            "Security Event 1102"
+
+        "Details" =
+            $Event.Message
+
+        "Time Created" =
+            $Event.TimeCreated
+    }
+}
+
+foreach ($Event in @($Sec10_PnpEvents)) {
+
+    $Sec10_Html += [PSCustomObject]@{
+        "Artifact" =
+            "Kernel-PnP Event 420"
+
+        "Details" =
+            $Event.Message
+
+        "Time Created" =
+            $Event.TimeCreated
+    }
+}
+
+Add-HtmlSection `
+    10 `
+    "System Security & USN Journal Audits" `
+    "USN state, time changes, log-clearing events and PnP activity" `
+    $Sec10_Html `
+    "No additional security/USN records returned."
+
+
+# 11 ---------------------------------------------------------------
+
+$Sec11_Html = @()
+
+foreach ($Service in @($Sec11_ServiceTable)) {
+
+    $Sec11_Html += $Service
+}
+
+foreach ($Policy in @($Sec11_Policies)) {
+
+    $Status = Get-ItemProperty `
+        -Path $Policy.Path `
+        -Name $Policy.Key `
+        -ErrorAction SilentlyContinue
+
+    $Sec11_Html += [PSCustomObject]@{
+        "Type" =
+            "Registry Policy"
+
+        "Name" =
+            $Policy.Name
+
+        "Path" =
+            $Policy.Path
+
+        "Key" =
+            $Policy.Key
+
+        "Configured Value" =
+            if ($Status) {
+                $Status.($Policy.Key)
+            }
+            else {
+                "Not configured"
+            }
+
+        "Expected Safe State" =
+            $Policy.Safe
+    }
+}
+
+$Sec11_Html += [PSCustomObject]@{
+    "Type" =
+        "Explorer Tracking"
+
+    "Name" =
+        "Start_TrackDocs"
+
+    "Path" =
+        "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+
+    "Configured Value" =
+        if ($Sec11_RecStatus) {
+            $Sec11_RecStatus.Start_TrackDocs
+        }
+        else {
+            "Not configured"
+        }
+}
+
+Add-HtmlSection `
+    11 `
+    "Critical Services & Registry Policies Audit" `
+    "Security-related Windows services and policy configuration" `
+    $Sec11_Html `
+    "No service/policy data returned."
+
+
+# 12 ---------------------------------------------------------------
+
+Add-HtmlSection `
+    12 `
+    "System-Wide Alternate Data Streams" `
+    "Non-standard NTFS streams discovered below C:\Users" `
+    $Sec12_AdsFound `
+    "No custom alternate data streams returned."
+
+
+# 13 ---------------------------------------------------------------
+
+Add-HtmlSection `
+    13 `
+    "BAM Registry Executions" `
+    "Background Activity Moderator executable traces" `
+    $Sec13_FlaggedBamEntries `
+    "No flagged BAM execution records returned."
+
+
+# 14 ---------------------------------------------------------------
+
+Add-HtmlSection `
+    14 `
+    "javaw.exe Active Network Connections" `
+    "TCP sockets owned by the Minecraft Java process" `
+    $Sec14_ParsedSockets `
+    "No active TCP connections were returned for javaw.exe."
+
+
+# 15 ---------------------------------------------------------------
+
+Add-HtmlSection `
+    15 `
+    "Suspicious Prefetch Trace" `
+    "System-wide Prefetch artifacts matching configured audit rules" `
+    $Sec15_SusPrefetch `
+    "No suspicious Prefetch artifacts returned."
+
+
+# 16 ---------------------------------------------------------------
+
+# $Trace is populated by the Section 16 block.
+# If your Section 16 implementation uses another variable name,
+# this fallback keeps the report functional.
+
+$Sec16_Html = @()
+
+if ($Trace) {
+
+    foreach ($Module in @($Trace)) {
+
+        $Sec16_Html += [PSCustomObject]@{
+            "Image Name" =
+                $Module.ImageName
+
+            "Base Address" =
+                if ($Module.BaseAddress -is [string]) {
+                    $Module.BaseAddress
+                }
+                else {
+                    "0x{0:X}" -f $Module.BaseAddress.ToInt64()
+                }
+
+            "Size" =
+                $Module.Size
+
+            "Sequence" =
+                $Module.Sequence
+
+            "Checksum" =
+                if ($Module.CheckSum) {
+                    "0x{0:X8}" -f $Module.CheckSum
+                }
+                else {
+                    "N/A"
+                }
+
+            "Timestamp" =
+                if ($Module.TimeDateStamp) {
+                    try {
+                        [DateTimeOffset]::FromUnixTimeSeconds(
+                            [int64]$Module.TimeDateStamp
+                        ).LocalDateTime.ToString(
+                            "yyyy-MM-dd HH:mm:ss"
+                        )
+                    }
+                    catch {
+                        "N/A"
+                    }
+                }
+                else {
+                    "N/A"
+                }
+        }
+    }
+}
+
+Add-HtmlSection `
+    16 `
+    "javaw.exe Unloaded Modules Audit" `
+    "Remote unload-event trace records read from the Java process" `
+    $Sec16_Html `
+    "No valid unloaded-module records returned."
+
+
+# 17 ---------------------------------------------------------------
+
+Add-HtmlSection `
+    17 `
+    "Prefetch Execution History" `
+    "Full Prefetch metadata and available eight-run execution timestamps" `
+    $PrefetchResults `
+    "No Prefetch execution-history records returned."
+
+
+# =====================================================================
+# FINAL HTML FOOTER
+# =====================================================================
+
+$HtmlFooter = @"
+
+</main>
+
+</div>
+
+
+<footer class="footer">
+
+Minecraft Forensic & Screenshare Suite ·
+Full-depth HTML export ·
+Generated $(Convert-HtmlSafe (
+    $ReportGeneratedAt.ToString("yyyy-MM-dd HH:mm:ss")
+))
+
+</footer>
+
+
+</body>
+</html>
+
+"@
+
+
+# =====================================================================
+# WRITE REPORT
+# =====================================================================
+
+$FullHtml =
+    $HtmlHeader +
+    $HtmlBody +
+    $HtmlFooter
+
+
+[System.IO.File]::WriteAllText(
+    $ReportPath,
+    $FullHtml,
+    [System.Text.UTF8Encoding]::new($false)
+)
+
+
+Write-Host ""
+Write-Host "======================================================================" `
+    -ForegroundColor Green
+
+Write-Host "  [+] BEAUTIFUL FULL-DEPTH HTML REPORT GENERATED" `
+    -ForegroundColor Green
+
+Write-Host "  [+] 17 structured forensic sections included" `
+    -ForegroundColor Cyan
+
+Write-Host "  [+] Console-equivalent output captured" `
+    -ForegroundColor Cyan
+
+Write-Host "  [+] Nested arrays/objects expanded instead of System.Object[]" `
+    -ForegroundColor Cyan
+
+Write-Host "  [+] Output: $ReportPath" `
+    -ForegroundColor Yellow
+
+Write-Host "======================================================================" `
+    -ForegroundColor Green
+
+
+# Open report automatically.
+Start-Process `
+    -FilePath $ReportPath `
+    -ErrorAction SilentlyContinue
+
 
 # Re-enable standard history save style on exit
 Set-PSReadLineOption -HistorySaveStyle SaveIncrementally -ErrorAction SilentlyContinue
