@@ -1,1 +1,2 @@
--
+https://raw.githubusercontent.com/mineticraftic/pikass/refs/heads/main/RedLotusTaskSentinel.exe | Task Sentinal
+https://raw.githubusercontent.com/mineticraftic/pikass/refs/heads/main/RedLotusAltChecker.exe | Alt Checker RL
