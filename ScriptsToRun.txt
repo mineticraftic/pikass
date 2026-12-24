@@ -1,1 +1,1 @@
-https://raw.githubusercontent.com/mineticraftic/pikass/refs/heads/main/testscript.ps1
+https://raw.githubusercontent.com/mineticraftic/pikass/refs/heads/main/ClientModScan.ps1
